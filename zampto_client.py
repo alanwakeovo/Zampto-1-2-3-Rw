@@ -191,13 +191,21 @@ def _ensure_logged_in(page: Page, account: dict[str, Any], shot_dir: Path) -> No
 
     _solve_turnstile(page, timeout_s=35.0)
 
-    login_btn = page.locator('button[type="submit"], button:has-text("Login")').first
+    # 精确匹配提交按钮，避免误点上方的 "Login with Email Code"
+    login_btn = page.locator('button[type="submit"]').first
+    if login_btn.count() == 0:
+        login_btn = page.get_by_role("button", name="Login", exact=True).first
     login_btn.click()
 
     try:
         page.wait_for_url(lambda url: "/auth/login" not in url, timeout=30000)
     except PlaywrightTimeoutError as exc:
         _safe_screenshot(page, shot_dir / f"login_blocked_{account['name']}.png", full_page=True)
+        body_text = page.inner_text("body")
+        if "Verify Code" in body_text or "Login Code" in body_text:
+            raise RuntimeError(
+                "账号触发了邮箱验证码二次校验，请改用有效的 storage_state 登录"
+            ) from exc
         raise RuntimeError(
             "登录未跳转，可能触发 Cloudflare Turnstile 人机验证或账号密码有误，请查看截图或改用有效的 storage_state"
         ) from exc
