@@ -15,7 +15,6 @@ try:
     from patchright.sync_api import (
         BrowserContext,
         Page,
-        Route,
         TimeoutError as PlaywrightTimeoutError,
         sync_playwright,
     )
@@ -23,7 +22,6 @@ except ImportError:
     from playwright.sync_api import (
         BrowserContext,
         Page,
-        Route,
         TimeoutError as PlaywrightTimeoutError,
         sync_playwright,
     )
@@ -31,14 +29,6 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 DASH_BASE_URL = "https://dash.zampto.net"
-
-AD_BLOCK_DOMAINS = (
-    "googlesyndication.com",
-    "doubleclick.net",
-    "googleadservices.com",
-    "adservice.google.com",
-    "fundingchoicesmessages.google.com",
-)
 
 
 @dataclass
@@ -93,22 +83,19 @@ def _safe_screenshot(page: Page, path: Path, full_page: bool = False) -> str | N
         return None
 
 
-def _block_ads_route(route: Route) -> None:
-    url = route.request.url.lower()
-    if any(domain in url for domain in AD_BLOCK_DOMAINS):
-        route.abort()
-    else:
-        route.continue_()
-
-
 def _dismiss_vignette_if_present(page: Page) -> None:
-    """Close Google AdSense vignette/interstitial overlays if they still appear."""
+    """Close Google AdSense vignette/interstitial overlays without blocking ad scripts."""
+    if "#google_vignette" in page.url:
+        clean_url = page.url.split("#google_vignette")[0]
+        logger.info("Detected #google_vignette overlay, navigating to clean URL: %s", clean_url)
+        page.goto(clean_url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(2000)
+        return
+
     for selector in (
         "#dismiss-button",
         'div[aria-label="Close ad"]',
         'button[aria-label="Close ad"]',
-        'span:has-text("Close")',
-        'div:has-text("Close")',
     ):
         try:
             loc = page.locator(selector).first
@@ -228,7 +215,6 @@ def _has_hcaptcha_token(page: Page) -> bool:
 
 def _solve_hcaptcha_modal(page: Page, timeout_s: float = 25.0) -> str:
     """Attempt to click the hCaptcha checkbox inside the Renew Server modal."""
-    # Check if hCaptcha modal appeared
     hcaptcha_iframe = page.locator('iframe[src*="hcaptcha.com"][src*="checkbox"], iframe[title*="hCaptcha"]').first
     if hcaptcha_iframe.count() == 0:
         return "no_captcha"
@@ -238,7 +224,6 @@ def _solve_hcaptcha_modal(page: Page, timeout_s: float = 25.0) -> str:
     clicked = False
 
     while time.monotonic() < deadline:
-        # Modal closed or token filled means verification succeeded
         if _has_hcaptcha_token(page) or hcaptcha_iframe.count() == 0 or not hcaptcha_iframe.is_visible():
             logger.info("hCaptcha verification passed.")
             return "passed"
@@ -257,7 +242,6 @@ def _solve_hcaptcha_modal(page: Page, timeout_s: float = 25.0) -> str:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to click hCaptcha checkbox: %s", exc)
 
-        # Check if an image challenge popped up
         challenge_iframe = page.locator('iframe[src*="hcaptcha.com"][src*="challenge"]').first
         if challenge_iframe.count() > 0 and challenge_iframe.is_visible():
             box = challenge_iframe.bounding_box()
@@ -383,7 +367,6 @@ def _check_and_start_console(
         result.power_status = "未在 Servers List 中找到 Console 入口"
         return
 
-    # 优先提取直链跳转，绕过点击触发的 Google AdSense 插屏广告
     href = console_trigger.get_attribute("href")
     console_page: Page = page
     opened_new_tab = False
@@ -467,9 +450,6 @@ def run_keepalive(
             except Exception:  # noqa: BLE001
                 launch_kwargs.pop("channel", None)
                 context = p.chromium.launch_persistent_context(**launch_kwargs)
-
-            # 拦截 Google AdSense 广告请求，防止全屏插屏广告遮挡页面
-            context.route("**/*", _block_ads_route)
 
             if storage_state and storage_state.get("cookies"):
                 context.add_cookies(storage_state["cookies"])
