@@ -1,0 +1,87 @@
+name: Zampto Multi-Account Keepalive
+
+on:
+  schedule:
+    # 每天 UTC 03:17 自动触发（每 2 天到期，每日运行留出 1 天容错窗口）
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      skip_jitter:
+        description: "跳过随机延迟（手动调试时勾选）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      indices: ${{ steps.gen.outputs.indices }}
+    steps:
+      - name: Generate isolated matrix indices
+        id: gen
+        env:
+          ACCOUNTS_JSON: ${{ secrets.ACCOUNTS_JSON }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, sys
+          raw = os.environ.get("ACCOUNTS_JSON", "").strip()
+          if not raw:
+              print("ERROR: Secret ACCOUNTS_JSON is empty.", file=sys.stderr)
+              sys.exit(1)
+          data = json.loads(raw)
+          if not isinstance(data, list) or not data:
+              print("ERROR: ACCOUNTS_JSON must be a non-empty JSON array.", file=sys.stderr)
+              sys.exit(1)
+          indices = list(range(len(data)))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"indices={json.dumps(indices)}\n")
+          print(f"Prepared {len(indices)} isolated keepalive job(s).")
+          EOF
+
+  keepalive:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        account_index: ${{ fromJson(needs.prepare.outputs.indices) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install sing-box
+        run: |
+          set -euo pipefail
+          TAG=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])")
+          VER="${TAG#v}"
+          URL="https://github.com/SagerNet/sing-box/releases/download/${TAG}/sing-box-${VER}-linux-amd64.tar.gz"
+          curl -fsSL -o sing-box.tar.gz "${URL}"
+          sudo tar -xzf sing-box.tar.gz --strip-components=1 -C /usr/local/bin --wildcards '*/sing-box'
+          sudo chmod +x /usr/local/bin/sing-box
+          rm -f sing-box.tar.gz
+          sing-box version
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies and Chromium
+        run: |
+          pip install --no-cache-dir -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run isolated keepalive for account #${{ matrix.account_index }}
+        env:
+          ACCOUNT_INDEX: ${{ matrix.account_index }}
+          ACCOUNTS_JSON: ${{ secrets.ACCOUNTS_JSON }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MAX_JITTER_SECONDS: ${{ inputs.skip_jitter && '0' || '300' }}
+        run: python3 main.py
