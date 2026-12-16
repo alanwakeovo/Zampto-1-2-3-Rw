@@ -15,6 +15,7 @@ try:
     from patchright.sync_api import (
         BrowserContext,
         Page,
+        Route,
         TimeoutError as PlaywrightTimeoutError,
         sync_playwright,
     )
@@ -22,6 +23,7 @@ except ImportError:
     from playwright.sync_api import (
         BrowserContext,
         Page,
+        Route,
         TimeoutError as PlaywrightTimeoutError,
         sync_playwright,
     )
@@ -29,6 +31,14 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 DASH_BASE_URL = "https://dash.zampto.net"
+
+AD_BLOCK_DOMAINS = (
+    "googlesyndication.com",
+    "doubleclick.net",
+    "googleadservices.com",
+    "adservice.google.com",
+    "fundingchoicesmessages.google.com",
+)
 
 
 @dataclass
@@ -83,6 +93,45 @@ def _safe_screenshot(page: Page, path: Path, full_page: bool = False) -> str | N
         return None
 
 
+def _block_ads_route(route: Route) -> None:
+    url = route.request.url.lower()
+    if any(domain in url for domain in AD_BLOCK_DOMAINS):
+        route.abort()
+    else:
+        route.continue_()
+
+
+def _dismiss_vignette_if_present(page: Page) -> None:
+    """Close Google AdSense vignette/interstitial overlays if they still appear."""
+    for selector in (
+        "#dismiss-button",
+        'div[aria-label="Close ad"]',
+        'button[aria-label="Close ad"]',
+        'span:has-text("Close")',
+        'div:has-text("Close")',
+    ):
+        try:
+            loc = page.locator(selector).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=2000)
+                page.wait_for_timeout(1000)
+                return
+        except Exception:  # noqa: BLE001
+            pass
+
+    for frame in page.frames:
+        if "google" in (frame.url or "").lower():
+            for selector in ("#dismiss-button", 'div[aria-label="Close ad"]', 'text="Close"'):
+                try:
+                    loc = frame.locator(selector).first
+                    if loc.count() > 0 and loc.is_visible():
+                        loc.click(timeout=2000)
+                        page.wait_for_timeout(1000)
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+
+
 def _has_turnstile_token(page: Page) -> bool:
     try:
         token = page.evaluate(
@@ -100,7 +149,6 @@ def _has_turnstile_token(page: Page) -> bool:
 
 
 def _find_turnstile_box(page: Page) -> dict[str, float] | None:
-    """Locate Turnstile bounding box via page.frames (penetrates closed Shadow DOM) or fallback selectors."""
     for frame in page.frames:
         if "challenges.cloudflare.com" in (frame.url or ""):
             try:
@@ -129,12 +177,10 @@ def _find_turnstile_box(page: Page) -> dict[str, float] | None:
 
 
 def _solve_turnstile(page: Page, timeout_s: float = 35.0) -> bool:
-    """Wait for Cloudflare Turnstile to auto-pass or click its checkbox."""
     logger.info("Checking for Cloudflare Turnstile...")
     deadline = time.monotonic() + timeout_s
     last_click_time = 0.0
 
-    # Give Turnstile 4s to render and potentially auto-pass
     page.wait_for_timeout(4000)
 
     while time.monotonic() < deadline:
@@ -154,13 +200,74 @@ def _solve_turnstile(page: Page, timeout_s: float = 35.0) -> bool:
                 page.mouse.click(target_x, target_y)
                 last_click_time = time.monotonic()
             else:
-                logger.debug("Turnstile widget box not found yet.")
                 last_click_time = now - 4.0
 
         page.wait_for_timeout(1000)
 
     logger.warning("Timed out waiting for Cloudflare Turnstile token.")
     return False
+
+
+def _has_hcaptcha_token(page: Page) -> bool:
+    try:
+        token = page.evaluate(
+            """() => {
+                const els = document.querySelectorAll(
+                    'textarea[name="h-captcha-response"], input[name="h-captcha-response"]'
+                );
+                for (const el of els) {
+                    if (el.value && el.value.trim().length > 0) return el.value.trim();
+                }
+                return '';
+            }"""
+        )
+        return bool(token)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _solve_hcaptcha_modal(page: Page, timeout_s: float = 25.0) -> str:
+    """Attempt to click the hCaptcha checkbox inside the Renew Server modal."""
+    # Check if hCaptcha modal appeared
+    hcaptcha_iframe = page.locator('iframe[src*="hcaptcha.com"][src*="checkbox"], iframe[title*="hCaptcha"]').first
+    if hcaptcha_iframe.count() == 0:
+        return "no_captcha"
+
+    logger.info("Detected hCaptcha modal on Renew Server, attempting to click checkbox...")
+    deadline = time.monotonic() + timeout_s
+    clicked = False
+
+    while time.monotonic() < deadline:
+        # Modal closed or token filled means verification succeeded
+        if _has_hcaptcha_token(page) or hcaptcha_iframe.count() == 0 or not hcaptcha_iframe.is_visible():
+            logger.info("hCaptcha verification passed.")
+            return "passed"
+
+        if not clicked:
+            try:
+                box = hcaptcha_iframe.bounding_box()
+                if box and box["width"] > 20 and box["height"] > 20:
+                    target_x = box["x"] + 28.0 + random.uniform(-3.0, 3.0)
+                    target_y = box["y"] + box["height"] / 2.0 + random.uniform(-3.0, 3.0)
+                    logger.info("Clicking hCaptcha checkbox at (%.1f, %.1f)", target_x, target_y)
+                    page.mouse.move(target_x, target_y, steps=random.randint(10, 18))
+                    page.wait_for_timeout(random.randint(150, 350))
+                    page.mouse.click(target_x, target_y)
+                    clicked = True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to click hCaptcha checkbox: %s", exc)
+
+        # Check if an image challenge popped up
+        challenge_iframe = page.locator('iframe[src*="hcaptcha.com"][src*="challenge"]').first
+        if challenge_iframe.count() > 0 and challenge_iframe.is_visible():
+            box = challenge_iframe.bounding_box()
+            if box and box["width"] > 250 and box["height"] > 250:
+                logger.warning("hCaptcha popped up an interactive image challenge.")
+                return "challenge"
+
+        page.wait_for_timeout(1000)
+
+    return "timeout"
 
 
 def _ensure_logged_in(page: Page, account: dict[str, Any], shot_dir: Path) -> None:
@@ -191,7 +298,6 @@ def _ensure_logged_in(page: Page, account: dict[str, Any], shot_dir: Path) -> No
 
     _solve_turnstile(page, timeout_s=35.0)
 
-    # 精确匹配提交按钮，避免误点上方的 "Login with Email Code"
     login_btn = page.locator('button[type="submit"]').first
     if login_btn.count() == 0:
         login_btn = page.get_by_role("button", name="Login", exact=True).first
@@ -216,14 +322,26 @@ def _renew_server(page: Page, account_name: str, server_id: str, shot_dir: Path,
     logger.info("[%s] Opening server page: %s", account_name, url)
     page.goto(url, wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(3000)
+    _dismiss_vignette_if_present(page)
 
     renew_btn = page.locator('button:has-text("Renew Server"), a:has-text("Renew Server")').first
     if renew_btn.count() > 0 and renew_btn.is_visible():
         if renew_btn.is_enabled():
             renew_btn.scroll_into_view_if_needed()
             renew_btn.click()
-            page.wait_for_timeout(5000)
-            result.renew_status = "已点击 Renew Server"
+            page.wait_for_timeout(3000)
+
+            captcha_state = _solve_hcaptcha_modal(page, timeout_s=25.0)
+            if captcha_state == "no_captcha":
+                page.wait_for_timeout(3000)
+                result.renew_status = "已点击 Renew Server"
+            elif captcha_state == "passed":
+                page.wait_for_timeout(5000)
+                result.renew_status = "已通过 hCaptcha 并完成 Renew Server"
+            elif captcha_state == "challenge":
+                result.renew_status = "触发 hCaptcha 图片验证（需人工或打码平台处理）"
+            else:
+                result.renew_status = "hCaptcha 验证超时，未完成续期"
         else:
             result.renew_status = "Renew 按钮当前不可用（可能尚未到续期窗口）"
     else:
@@ -250,6 +368,7 @@ def _check_and_start_console(
     logger.info("[%s] Checking console status for server #%s", account_name, server_id)
     page.goto(f"{DASH_BASE_URL}/servers", wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(3000)
+    _dismiss_vignette_if_present(page)
 
     card = (
         page.locator(
@@ -264,19 +383,28 @@ def _check_and_start_console(
         result.power_status = "未在 Servers List 中找到 Console 入口"
         return
 
+    # 优先提取直链跳转，绕过点击触发的 Google AdSense 插屏广告
+    href = console_trigger.get_attribute("href")
     console_page: Page = page
     opened_new_tab = False
-    try:
-        with context.expect_page(timeout=8000) as new_page_info:
-            console_trigger.click()
-        console_page = new_page_info.value
+
+    if href and href.startswith("http"):
+        console_page = context.new_page()
         opened_new_tab = True
-    except PlaywrightTimeoutError:
-        console_page = page
+        console_page.goto(href, wait_until="domcontentloaded", timeout=30000)
+    else:
+        try:
+            with context.expect_page(timeout=8000) as new_page_info:
+                console_trigger.click()
+            console_page = new_page_info.value
+            opened_new_tab = True
+        except PlaywrightTimeoutError:
+            console_page = page
 
     try:
         console_page.wait_for_load_state("domcontentloaded", timeout=30000)
         console_page.wait_for_timeout(6000)
+        _dismiss_vignette_if_present(console_page)
 
         page_text = console_page.inner_text("body")
         is_offline = bool(re.search(r"\bOffline\b", page_text, re.IGNORECASE))
@@ -339,6 +467,9 @@ def run_keepalive(
             except Exception:  # noqa: BLE001
                 launch_kwargs.pop("channel", None)
                 context = p.chromium.launch_persistent_context(**launch_kwargs)
+
+            # 拦截 Google AdSense 广告请求，防止全屏插屏广告遮挡页面
+            context.route("**/*", _block_ads_route)
 
             if storage_state and storage_state.get("cookies"):
                 context.add_cookies(storage_state["cookies"])
