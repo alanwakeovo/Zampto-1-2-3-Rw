@@ -3,12 +3,27 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import random
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+try:
+    from patchright.sync_api import (
+        BrowserContext,
+        Page,
+        TimeoutError as PlaywrightTimeoutError,
+        sync_playwright,
+    )
+except ImportError:
+    from playwright.sync_api import (
+        BrowserContext,
+        Page,
+        TimeoutError as PlaywrightTimeoutError,
+        sync_playwright,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +82,75 @@ def _safe_screenshot(page: Page, path: Path, full_page: bool = False) -> str | N
         return None
 
 
+def _has_turnstile_token(page: Page) -> bool:
+    try:
+        token = page.evaluate(
+            """() => {
+                const el = document.querySelector('input[name="cf-turnstile-response"]');
+                return el ? el.value.trim() : '';
+            }"""
+        )
+        return bool(token)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _solve_turnstile(page: Page, timeout_s: float = 35.0) -> bool:
+    """Detect Cloudflare Turnstile widget, click checkbox if needed, and wait for token."""
+    has_widget = (
+        page.locator('input[name="cf-turnstile-response"]').count() > 0
+        or page.locator('iframe[src*="challenges.cloudflare.com"]').count() > 0
+        or page.locator(".cf-turnstile").count() > 0
+    )
+    if not has_widget:
+        return True
+
+    logger.info("Detected Cloudflare Turnstile widget, waiting for verification...")
+    deadline = time.monotonic() + timeout_s
+    last_click_time = 0.0
+
+    while time.monotonic() < deadline:
+        if _has_turnstile_token(page):
+            logger.info("Cloudflare Turnstile token acquired.")
+            return True
+
+        # Retry clicking the checkbox every 6 seconds if token is still empty
+        now = time.monotonic()
+        if now - last_click_time >= 6.0:
+            clicked = False
+            for selector in (
+                'iframe[src*="challenges.cloudflare.com"]',
+                ".cf-turnstile iframe",
+                ".cf-turnstile",
+            ):
+                loc = page.locator(selector).first
+                if loc.count() > 0 and loc.is_visible():
+                    box = loc.bounding_box()
+                    if box and box["width"] > 20 and box["height"] > 20:
+                        # Turnstile checkbox sits on the left side of the widget
+                        target_x = box["x"] + min(32.0, box["width"] * 0.15) + random.uniform(-3.0, 3.0)
+                        target_y = box["y"] + box["height"] / 2.0 + random.uniform(-3.0, 3.0)
+                        logger.info(
+                            "Clicking Turnstile checkbox at (%.1f, %.1f) via %s",
+                            target_x,
+                            target_y,
+                            selector,
+                        )
+                        page.mouse.move(target_x, target_y, steps=random.randint(8, 16))
+                        page.wait_for_timeout(random.randint(120, 300))
+                        page.mouse.click(target_x, target_y)
+                        last_click_time = time.monotonic()
+                        clicked = True
+                        break
+            if not clicked:
+                last_click_time = now - 4.0
+
+        page.wait_for_timeout(1000)
+
+    logger.warning("Timed out waiting for Cloudflare Turnstile token.")
+    return False
+
+
 def _ensure_logged_in(page: Page, account: dict[str, Any], shot_dir: Path) -> None:
     """Verify existing session or perform email/password login."""
     page.goto(f"{DASH_BASE_URL}/servers", wait_until="domcontentloaded", timeout=45000)
@@ -82,11 +166,20 @@ def _ensure_logged_in(page: Page, account: dict[str, Any], shot_dir: Path) -> No
         raise RuntimeError("Session 已失效且未配置 email/password，请更新 storage_state 或登录凭据")
 
     logger.info("Session not active; submitting login form for %s", account["name"])
-    page.locator('input[type="email"], input[name="email"]').first.fill(email)
-    page.locator('input[type="password"], input[name="password"]').first.fill(password)
+    email_input = page.locator('input[type="email"], input[name="email"]').first
+    password_input = page.locator('input[type="password"], input[name="password"]').first
 
-    # Wait briefly in case Cloudflare Turnstile auto-completes normally
-    page.wait_for_timeout(4000)
+    email_input.click()
+    email_input.fill(email)
+    page.wait_for_timeout(random.randint(300, 700))
+
+    password_input.click()
+    password_input.fill(password)
+    page.wait_for_timeout(random.randint(800, 1500))
+
+    # Solve Cloudflare Turnstile before clicking Login
+    _solve_turnstile(page, timeout_s=35.0)
+
     login_btn = page.locator('button[type="submit"], button:has-text("Login")').first
     login_btn.click()
 
@@ -117,7 +210,6 @@ def _renew_server(page: Page, account_name: str, server_id: str, shot_dir: Path,
     else:
         result.renew_status = "未找到 Renew Server 按钮"
 
-    # Try to read updated Expiry text
     body_text = page.inner_text("body")
     match = re.search(r"Expiry\s*\(Next Renewal\)\s*:\s*([^\n]+)", body_text, re.IGNORECASE)
     if match:
@@ -140,7 +232,6 @@ def _check_and_start_console(
     page.goto(f"{DASH_BASE_URL}/servers", wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(3000)
 
-    # Locate the server card containing #<server_id> and its Console button/link
     card = (
         page.locator(
             f'div:has-text("#{server_id}"), article:has-text("#{server_id}"), section:has-text("#{server_id}")'
@@ -211,7 +302,10 @@ def run_keepalive(
     )
 
     storage_state = _parse_storage_state(account.get("storage_state"))
-    launch_kwargs: dict[str, Any] = {"headless": headless}
+    launch_kwargs: dict[str, Any] = {
+        "headless": headless,
+        "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+    }
     if proxy_url:
         launch_kwargs["proxy"] = {"server": proxy_url}
 
@@ -224,7 +318,11 @@ def run_keepalive(
         context_kwargs["storage_state"] = storage_state
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(**launch_kwargs)
+        try:
+            browser = p.chromium.launch(channel="chrome", **launch_kwargs)
+        except Exception:  # noqa: BLE001
+            browser = p.chromium.launch(**launch_kwargs)
+
         context = browser.new_context(**context_kwargs)
         page = context.new_page()
         try:
