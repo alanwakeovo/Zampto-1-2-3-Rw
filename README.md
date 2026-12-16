@@ -64,19 +64,15 @@
     "name": "acc_01",
     "email": "user1@example.com",
     "password": "your_password",
-    "server_ids": ["18549"],
-    "proxy_uri": "vless://uuid@host:443?security=reality&pbk=xxx&fp=chrome&sni=example.com&sid=xxx&flow=xtls-rprx-vision#node1",
-    "timezone": "America/New_York",
-    "locale": "en-US"
+    "server_id": "18549",
+    "proxy_uri": "vless://uuid@host:443?security=reality&pbk=xxx&fp=chrome&sni=example.com&sid=xxx&flow=xtls-rprx-vision#node1"
   },
   {
     "name": "acc_02",
     "email": "user2@example.com",
     "password": "your_password",
     "server_id": "19002",
-    "proxy_uri": "hy2://password@host:443?sni=example.com#node2",
-    "timezone": "Asia/Tokyo",
-    "locale": "ja-JP"
+    "proxy_uri": "hy2://password@host:443?sni=example.com#node2"
   }
 ]
 ```
