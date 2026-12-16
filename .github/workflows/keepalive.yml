@@ -35,10 +35,12 @@ jobs:
           if not isinstance(data, list) or not data:
               print("ERROR: ACCOUNTS_JSON must be a non-empty JSON array.", file=sys.stderr)
               sys.exit(1)
-          indices = list(range(len(data)))
+          # Use comma-separated indices without '[' or ']' so GitHub Actions does not
+          # falsely match brackets from multi-line ACCOUNTS_JSON secrets and skip output.
+          indices = ",".join(str(i) for i in range(len(data)))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"indices={json.dumps(indices)}\n")
-          print(f"Prepared {len(indices)} isolated keepalive job(s).")
+              f.write(f"indices={indices}\n")
+          print(f"Prepared {len(data)} isolated keepalive job(s).")
           EOF
 
   keepalive:
@@ -49,7 +51,7 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix:
-        account_index: ${{ fromJson(needs.prepare.outputs.indices) }}
+        account_index: ${{ fromJson(format('[{0}]', needs.prepare.outputs.indices)) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
