@@ -35,6 +35,8 @@ jobs:
           if not isinstance(data, list) or not data:
               print("ERROR: ACCOUNTS_JSON must be a non-empty JSON array.", file=sys.stderr)
               sys.exit(1)
+          # Use comma-separated indices without '[' or ']' so GitHub Actions does not
+          # falsely match brackets from multi-line ACCOUNTS_JSON secrets and skip output.
           indices = ",".join(str(i) for i in range(len(data)))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"indices={indices}\n")
@@ -71,13 +73,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python dependencies, Xvfb and Chrome
+      - name: Install Python dependencies and Chromium
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb
           pip install --no-cache-dir -r requirements.txt
-          patchright install chrome
-          patchright install-deps chrome
+          playwright install chromium
+          playwright install-deps chromium
 
       - name: Run isolated keepalive for account #${{ matrix.account_index }}
         env:
@@ -85,5 +85,7 @@ jobs:
           ACCOUNTS_JSON: ${{ secrets.ACCOUNTS_JSON }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          CAPTCHA_PROVIDER: ${{ secrets.CAPTCHA_PROVIDER }}
+          CAPTCHA_API_KEY: ${{ secrets.CAPTCHA_API_KEY }}
           MAX_JITTER_SECONDS: ${{ inputs.skip_jitter && '0' || '300' }}
-        run: xvfb-run -a --server-args="-screen 0 1366x900x24" python3 main.py --headed
+        run: python3 main.py
