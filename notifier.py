@@ -39,10 +39,20 @@ def format_report_caption(report: KeepAliveReport) -> str:
         if srv.error:
             lines.append(f"  - 错误: {html.escape(srv.error)}")
 
-    caption = "\n".join(lines)
-    if len(caption) > TELEGRAM_CAPTION_LIMIT:
-        caption = caption[: TELEGRAM_CAPTION_LIMIT - 16] + "\n...(内容已截断)"
-    return caption
+    # 按行安全截断，避免截断在 <b> / <code> 标签内部导致 Telegram HTML 解析报错
+    suffix = "\n...(内容已截断)"
+    kept: list[str] = []
+    total_len = 0
+    for idx, line in enumerate(lines):
+        sep_len = 1 if kept else 0
+        reserve = len(suffix) if idx < len(lines) - 1 else 0
+        if total_len + sep_len + len(line) + reserve > TELEGRAM_CAPTION_LIMIT:
+            kept.append("...(内容已截断)")
+            break
+        kept.append(line)
+        total_len += sep_len + len(line)
+
+    return "\n".join(kept)
 
 
 def send_telegram_report(
