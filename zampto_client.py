@@ -12,50 +12,46 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from playwright.sync_api import (
-    BrowserContext,
-    Frame,
-    Locator,
-    Page,
-    Route,
-    TimeoutError as PlaywrightTimeoutError,
-    sync_playwright,
-)
+
+try:
+    from patchright.sync_api import (
+        BrowserContext,
+        Locator,
+        Page,
+        TimeoutError as PlaywrightTimeoutError,
+        sync_playwright,
+    )
+
+    USING_PATCHRIGHT = True
+except ImportError:
+    from playwright.sync_api import (
+        BrowserContext,
+        Locator,
+        Page,
+        TimeoutError as PlaywrightTimeoutError,
+        sync_playwright,
+    )
+
+    USING_PATCHRIGHT = False
 
 logger = logging.getLogger(__name__)
 
 DASH_BASE_URL = "https://dash.zampto.net"
 
-# 拦截 Google AdSense 广告与 #google_vignette 插页脚本（不拦截 Cloudflare / hCaptcha）
-AD_BLOCK_DOMAINS = (
-    "googlesyndication.com",
-    "doubleclick.net",
-    "googleadservices.com",
-    "adservice.google.",
-    "adtrafficquality.google",
-    "fundingchoicesmessages.google.com",
-    "googletagservices.com",
-    "google-analytics.com",
+_NO_ARG = object()
+
+# 仅精准拦截 Google AdSense 与 #google_vignette 广告请求，不干扰 Cloudflare / hCaptcha 正常流量
+AD_BLOCK_REGEX = re.compile(
+    r"(googlesyndication\.com|doubleclick\.net|googleadservices\.com|"
+    r"adservice\.google\.|adtrafficquality\.google|"
+    r"fundingchoicesmessages\.google\.com|googletagservices\.com|"
+    r"google-analytics\.com)",
+    re.IGNORECASE,
 )
 
-# 注入反检测脚本 + 捕获 hcaptcha.render 注册的回调函数（支持匿名回调）
-STEALTH_AND_HOOK_INIT_SCRIPT = r"""
+# 仅在配置了打码 API 时注入，用于捕获 hcaptcha.render 注册的匿名回调函数
+HCAPTCHA_CALLBACK_HOOK_SCRIPT = r"""
 (() => {
-  try {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  } catch (e) {}
-
-  try {
-    if (!window.chrome) {
-      window.chrome = { runtime: {} };
-    }
-  } catch (e) {}
-
-  try {
-    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-  } catch (e) {}
-
-  // Hook hcaptcha.render 以记录所有注册的 callback
   window.__hcaptcha_callbacks = [];
   const wrapHcaptcha = (obj) => {
     if (!obj || obj.__hooked_by_keeper) return obj;
@@ -108,6 +104,17 @@ class KeepAliveReport:
     error: str | None = None
 
 
+def _eval_page_world(page: Page, expression: str, arg: Any = _NO_ARG) -> Any:
+    """Evaluate JS in the page's main world (handles Patchright's isolated_context default)."""
+    if USING_PATCHRIGHT:
+        if arg is _NO_ARG:
+            return page.evaluate(expression, isolated_context=False)
+        return page.evaluate(expression, arg, isolated_context=False)
+    if arg is _NO_ARG:
+        return page.evaluate(expression)
+    return page.evaluate(expression, arg)
+
+
 def _sanitize_filename(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_") or "account"
 
@@ -142,14 +149,6 @@ def _safe_screenshot(page: Page, path: Path, full_page: bool = False) -> str | N
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to capture screenshot %s: %s", path, exc)
         return None
-
-
-def _block_ad_routes(route: Route) -> None:
-    url = route.request.url.lower()
-    if any(domain in url for domain in AD_BLOCK_DOMAINS):
-        route.abort()
-        return
-    route.continue_()
 
 
 def _dismiss_vignette_if_present(page: Page) -> bool:
@@ -231,7 +230,6 @@ def _solve_captcha_via_api(
                 logger.error("Captcha createTask failed (%s): %s", provider_norm, data)
                 return None
 
-            # Some providers return solution immediately
             if data.get("status") == "ready" and data.get("solution"):
                 sol = data["solution"]
                 return sol.get("gRecaptchaResponse") or sol.get("token")
@@ -344,7 +342,8 @@ def _handle_cloudflare_turnstile(
                 captcha_provider, captcha_api_key, "turnstile", page.url, str(sitekey)
             )
             if token:
-                page.evaluate(
+                _eval_page_world(
+                    page,
                     """(tok) => {
                         document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]').forEach(el => {
                             el.value = tok;
@@ -422,7 +421,8 @@ def _extract_expiry(body_text: str) -> str:
 
 def _get_hcaptcha_token(page: Page) -> str:
     try:
-        token = page.evaluate(
+        token = _eval_page_world(
+            page,
             """() => {
                 const selectors = [
                     'textarea[name="h-captcha-response"]',
@@ -444,7 +444,7 @@ def _get_hcaptcha_token(page: Page) -> str:
                     }
                 } catch (e) {}
                 return '';
-            }"""
+            }""",
         )
         return str(token or "")
     except Exception:  # noqa: BLE001
@@ -515,8 +515,9 @@ def _is_hcaptcha_challenge_visible(page: Page) -> bool:
 
 
 def _inject_hcaptcha_token_and_submit(page: Page, token: str) -> None:
-    """Inject solved hCaptcha token into DOM, invoke callbacks, and click modal confirm if present."""
-    page.evaluate(
+    """Inject solved hCaptcha token into DOM, invoke main-world callbacks, and click modal confirm if present."""
+    _eval_page_world(
+        page,
         """(tok) => {
             const selectors = [
                 'textarea[name="h-captcha-response"]',
@@ -555,7 +556,6 @@ def _inject_hcaptcha_token_and_submit(page: Page, token: str) -> None:
     )
     page.wait_for_timeout(1500)
 
-    # If the modal still has a visible confirm/submit button, click it
     submit_btn = page.locator(
         '.modal button[type="submit"], '
         '[role="dialog"] button[type="submit"], '
@@ -603,12 +603,12 @@ def _handle_renew_hcaptcha(
         logger.info("Clicking hCaptcha checkbox at (%.1f, %.1f)", click_x, click_y)
         _human_click_point(page, click_x, click_y)
 
-        # Wait up to 8s to see if it passes or opens an image challenge
         for _ in range(8):
             page.wait_for_timeout(1000)
-            if _get_hcaptcha_token(page):
+            tok = _get_hcaptcha_token(page)
+            if tok:
                 logger.info("hCaptcha passed via checkbox click.")
-                _inject_hcaptcha_token_and_submit(page, _get_hcaptcha_token(page))
+                _inject_hcaptcha_token_and_submit(page, tok)
                 return True, "已通过 hCaptcha 并提交 Renew Server"
             if checkbox_iframe.count() == 0 or not checkbox_iframe.is_visible():
                 logger.info("hCaptcha modal closed automatically after checkbox click.")
@@ -683,7 +683,6 @@ def _renew_server(
         result.renew_ok = False
         result.renew_status = "未找到 Renew Server 按钮"
 
-    # Re-read updated Expiry text
     body_text = page.inner_text("body")
     expiry_after = _extract_expiry(body_text) or expiry_before
     if expiry_after:
@@ -746,8 +745,6 @@ def _open_console_page(
     Open the server's Console page reliably, avoiding #google_vignette traps.
     Returns (console_page, opened_new_tab).
     """
-    # Strategy 1: Try Console / Control Panel directly on the already-open /server?id=... page
-    # Strategy 2: Fall back to /servers list card
     sources = [
         ("server_detail", f"{DASH_BASE_URL}/server?id={server_id}"),
         ("servers_list", f"{DASH_BASE_URL}/servers"),
@@ -768,7 +765,6 @@ def _open_console_page(
             if trigger is None:
                 break
 
-            # If trigger is an <a> with a direct external/console href, record it as fallback
             direct_href = ""
             try:
                 href_val = trigger.get_attribute("href")
@@ -794,7 +790,6 @@ def _open_console_page(
                 pass
             console_page.wait_for_timeout(3000)
 
-            # If vignette intercepted the click, clear it and retry (or open direct_href)
             if "#google_vignette" in console_page.url:
                 _dismiss_vignette_if_present(console_page)
                 if direct_href and not _is_dash_list_or_detail_url(direct_href):
@@ -807,11 +802,9 @@ def _open_console_page(
                     logger.info("Vignette intercepted Console click (attempt %d), retrying...", attempt + 1)
                     continue
 
-            # Verify we actually left dash.zampto.net/servers or /server
             if not _is_dash_list_or_detail_url(console_page.url):
                 return console_page, opened_new_tab
 
-            # If click didn't navigate away, try direct_href if available
             if direct_href and not _is_dash_list_or_detail_url(direct_href):
                 logger.info("Click stayed on dashboard; navigating directly to %s", direct_href)
                 console_page.goto(direct_href, wait_until="domcontentloaded", timeout=30000)
@@ -852,9 +845,6 @@ def _detect_console_power_state(console_page: Page) -> str:
     stop_enabled = stop_exists and stop_btn.is_enabled()
     restart_enabled = restart_exists and restart_btn.is_enabled()
 
-    # Pterodactyl classic button logic:
-    # - Online/Running: Start is disabled, Stop/Restart are enabled
-    # - Offline: Start is enabled, Stop is disabled
     if re.search(r"\bStarting\b", body_text, re.IGNORECASE):
         return "starting"
     if (stop_enabled or restart_enabled) and not start_enabled:
@@ -862,7 +852,6 @@ def _detect_console_power_state(console_page: Page) -> str:
     if start_enabled and (not stop_enabled):
         return "offline"
 
-    # Text fallback
     if re.search(r"\b(Running|Online)\b", body_text, re.IGNORECASE):
         return "online"
     if re.search(r"\bOffline\b", body_text, re.IGNORECASE):
@@ -894,7 +883,6 @@ def _check_and_start_console(
     try:
         logger.info("[%s] Entered console URL: %s", account_name, console_page.url)
 
-        # Wait for power buttons / WebSocket status to render (up to 18s)
         state = "unknown"
         for _ in range(9):
             console_page.wait_for_timeout(2000)
@@ -902,7 +890,6 @@ def _check_and_start_console(
             if state != "unknown":
                 break
 
-        # Extra wait to let Pterodactyl WebSocket settle if just connected
         if state in {"offline", "unknown"}:
             console_page.wait_for_timeout(3000)
             state = _detect_console_power_state(console_page)
@@ -957,7 +944,6 @@ def run_keepalive(
     shot_dir = Path(screenshot_dir)
     shot_dir.mkdir(parents=True, exist_ok=True)
 
-    # Allow per-account captcha config to override global env
     eff_captcha_provider = str(account.get("captcha_provider") or captcha_provider or "").strip()
     eff_captcha_api_key = str(account.get("captcha_api_key") or captcha_api_key or "").strip()
 
@@ -971,36 +957,45 @@ def run_keepalive(
     launch_kwargs: dict[str, Any] = {
         "headless": headless,
         "args": [
-            "--disable-blink-features=AutomationControlled",
             "--no-sandbox",
             "--disable-dev-shm-usage",
-            "--disable-infobars",
             "--window-size=1366,900",
         ],
     }
+    if not USING_PATCHRIGHT:
+        launch_kwargs["args"].append("--disable-blink-features=AutomationControlled")
     if proxy_url:
         launch_kwargs["proxy"] = {"server": proxy_url}
 
+    logger.info("[%s] Browser engine: %s (headless=%s)", account_name, "patchright" if USING_PATCHRIGHT else "playwright", headless)
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(**launch_kwargs)
-        chrome_ver = browser.version or "131.0.0.0"
-        user_agent = (
-            f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            f"(KHTML, like Gecko) Chrome/{chrome_ver} Safari/537.36"
-        )
+        try:
+            browser = p.chromium.launch(channel="chrome", **launch_kwargs)
+            logger.info("[%s] Launched Chrome channel", account_name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] Chrome channel unavailable (%s); falling back to Chromium", account_name, exc)
+            browser = p.chromium.launch(**launch_kwargs)
 
         context_kwargs: dict[str, Any] = {
             "viewport": {"width": 1366, "height": 900},
-            "user_agent": user_agent,
             "timezone_id": account.get("timezone", "UTC"),
             "locale": account.get("locale", "en-US"),
         }
+        # 仅在无头模式下消除 HeadlessChrome UA 特征；有头模式保持原生 UA 与 Client Hints 一致
+        if headless:
+            chrome_ver = browser.version or "131.0.0.0"
+            context_kwargs["user_agent"] = (
+                f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                f"(KHTML, like Gecko) Chrome/{chrome_ver} Safari/537.36"
+            )
         if storage_state:
             context_kwargs["storage_state"] = storage_state
 
         context = browser.new_context(**context_kwargs)
-        context.add_init_script(STEALTH_AND_HOOK_INIT_SCRIPT)
-        context.route("**/*", _block_ad_routes)
+        if eff_captcha_provider and eff_captcha_api_key:
+            context.add_init_script(HCAPTCHA_CALLBACK_HOOK_SCRIPT)
+        context.route(AD_BLOCK_REGEX, lambda route: route.abort())
 
         page = context.new_page()
         try:
