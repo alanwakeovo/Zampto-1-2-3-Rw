@@ -65,6 +65,8 @@ def main() -> int:
 
     tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+    captcha_provider = os.environ.get("CAPTCHA_PROVIDER", "").strip()
+    captcha_api_key = os.environ.get("CAPTCHA_API_KEY", "").strip()
 
     proxy: SingBoxProxy | None = None
     proxy_url: str | None = None
@@ -87,6 +89,8 @@ def main() -> int:
                 egress_ip=egress_ip,
                 screenshot_dir=tmp_dir,
                 headless=not args.headed,
+                captcha_provider=captcha_provider,
+                captcha_api_key=captcha_api_key,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("[%s] Runner failed before completion", account_name)
