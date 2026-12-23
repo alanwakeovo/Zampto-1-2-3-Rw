@@ -41,15 +41,6 @@ DASH_BASE_URL = "https://dash.zampto.net"
 
 _NO_ARG = object()
 
-# 仅精准拦截 Google AdSense 与 #google_vignette 广告请求，不干扰 Cloudflare / hCaptcha 正常流量
-AD_BLOCK_REGEX = re.compile(
-    r"(googlesyndication\.com|doubleclick\.net|googleadservices\.com|"
-    r"adservice\.google\.|adtrafficquality\.google|"
-    r"fundingchoicesmessages\.google\.com|googletagservices\.com|"
-    r"google-analytics\.com)",
-    re.IGNORECASE,
-)
-
 # 仅在配置了打码 API 时注入，用于捕获 hcaptcha.render 注册的匿名回调函数
 HCAPTCHA_CALLBACK_HOOK_SCRIPT = r"""
 (() => {
@@ -190,7 +181,7 @@ def _safe_screenshot(page: Page, path: Path, full_page: bool = False) -> str | N
 
 
 def _dismiss_vignette_if_present(page: Page) -> bool:
-    """If #google_vignette still appeared, navigate to the clean URL and return True."""
+    """If #google_vignette appeared, navigate to the clean URL and return True."""
     if "#google_vignette" in page.url:
         clean_url = page.url.split("#google_vignette", 1)[0]
         logger.info("Detected #google_vignette overlay, navigating to clean URL: %s", clean_url)
@@ -198,6 +189,28 @@ def _dismiss_vignette_if_present(page: Page) -> bool:
         page.wait_for_timeout(2000)
         return True
     return False
+
+
+def _dismiss_adblock_overlay(page: Page) -> bool:
+    """Remove Zampto's #adblocker-overlay modal if triggered (e.g. by upstream DNS ad blocking)."""
+    try:
+        removed = page.evaluate(
+            """() => {
+                const el = document.getElementById('adblocker-overlay');
+                if (el) {
+                    el.remove();
+                    if (document.body) document.body.style.overflow = '';
+                    if (document.documentElement) document.documentElement.style.overflow = '';
+                    return true;
+                }
+                return false;
+            }"""
+        )
+        if removed:
+            logger.warning("Detected and removed #adblocker-overlay modal.")
+        return bool(removed)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _human_click_point(page: Page, x: float, y: float) -> None:
@@ -459,6 +472,7 @@ def _ensure_logged_in(
         page.goto(f"{DASH_BASE_URL}/servers", wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(2500)
         _dismiss_vignette_if_present(page)
+        _dismiss_adblock_overlay(page)
 
         if "/auth/login" not in page.url:
             logger.info("Existing session is active for %s", account_name)
@@ -482,7 +496,7 @@ def _ensure_logged_in(
                     logger.info("Session became active after reload for %s", account_name)
                     return
 
-            # 等待 Turnstile iframe、自动通过的 token 或“暂时不可用”提示出现（避免代理较慢时漏判）
+            # 等待 Turnstile iframe、自动通过的 token 或“暂时不可用”提示出现
             wait_deadline = time.monotonic() + 12.0
             while time.monotonic() < wait_deadline:
                 if _is_turnstile_unavailable(page) or _get_turnstile_token(page):
@@ -665,6 +679,7 @@ def _is_hcaptcha_challenge_visible(page: Page) -> bool:
 
 def _inject_hcaptcha_token_and_submit(page: Page, token: str) -> None:
     """Inject solved hCaptcha token into DOM, invoke main-world callbacks, and click modal confirm if present."""
+    _dismiss_adblock_overlay(page)
     _eval_page_world(
         page,
         """(tok) => {
@@ -731,6 +746,8 @@ def _handle_renew_hcaptcha(
     Handle hCaptcha modal triggered by Renew Server.
     Returns (solved_ok, status_message).
     """
+    _dismiss_adblock_overlay(page)
+
     checkbox_iframe = page.locator(
         'iframe[src*="hcaptcha.com"][src*="frame=checkbox"], iframe[title*="hCaptcha" i], iframe[src*="hcaptcha.com"]'
     ).first
@@ -745,6 +762,8 @@ def _handle_renew_hcaptcha(
         return True, "已点击 Renew Server"
 
     # 1. Try clicking the checkbox first (may pass directly without image challenge)
+    challenge_detected = False
+    _dismiss_adblock_overlay(page)
     box = checkbox_iframe.bounding_box()
     if box and box["width"] > 20 and box["height"] > 20:
         click_x = box["x"] + min(28.0, box["width"] * 0.12)
@@ -752,7 +771,7 @@ def _handle_renew_hcaptcha(
         logger.info("Clicking hCaptcha checkbox at (%.1f, %.1f)", click_x, click_y)
         _human_click_point(page, click_x, click_y)
 
-        for _ in range(8):
+        for _ in range(15):
             page.wait_for_timeout(1000)
             tok = _get_hcaptcha_token(page)
             if tok:
@@ -763,6 +782,7 @@ def _handle_renew_hcaptcha(
                 logger.info("hCaptcha modal closed automatically after checkbox click.")
                 return True, "已通过 hCaptcha 并完成 Renew Server"
             if _is_hcaptcha_challenge_visible(page):
+                challenge_detected = True
                 logger.warning("hCaptcha popped up an interactive image challenge.")
                 break
 
@@ -770,7 +790,7 @@ def _handle_renew_hcaptcha(
     if captcha_provider and captcha_api_key:
         sitekey = _extract_hcaptcha_sitekey(page)
         if not sitekey:
-            return False, "触发 hCaptcha 图片验证，但未能提取到 sitekey"
+            return False, "触发 hCaptcha 验证，但未能提取到 sitekey"
         token = _solve_captcha_via_api(
             provider=captcha_provider,
             api_key=captcha_api_key,
@@ -782,9 +802,11 @@ def _handle_renew_hcaptcha(
             _inject_hcaptcha_token_and_submit(page, token)
             page.wait_for_timeout(3000)
             return True, f"已通过 {captcha_provider} 自动完成 hCaptcha 并提交 Renew"
-        return False, f"触发 hCaptcha 图片验证，且 {captcha_provider} 打码失败"
+        return False, f"触发 hCaptcha 验证，且 {captcha_provider} 打码失败"
 
-    return False, "触发 hCaptcha 图片验证（需配置 CAPTCHA_API_KEY 或人工处理）"
+    if challenge_detected:
+        return False, "触发 hCaptcha 图片验证（需配置 CAPTCHA_API_KEY 或人工处理）"
+    return False, "点击 hCaptcha 勾选框后超时未获取到 token（请查看截图确认是否被遮挡或弹窗）"
 
 
 def _renew_server(
@@ -801,16 +823,19 @@ def _renew_server(
     page.goto(url, wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(3000)
     _dismiss_vignette_if_present(page)
+    _dismiss_adblock_overlay(page)
 
     expiry_before = _extract_expiry(page.inner_text("body"))
 
     renew_btn = page.locator('button:has-text("Renew Server"), a:has-text("Renew Server")').first
     if renew_btn.count() > 0 and renew_btn.is_visible():
         if renew_btn.is_enabled():
+            _dismiss_adblock_overlay(page)
             renew_btn.scroll_into_view_if_needed()
             renew_btn.click()
             page.wait_for_timeout(3000)
             _dismiss_vignette_if_present(page)
+            _dismiss_adblock_overlay(page)
 
             hcaptcha_present = (
                 page.locator('iframe[src*="hcaptcha.com"], .h-captcha').count() > 0
@@ -891,9 +916,22 @@ def _open_console_page(
     server_id: str,
 ) -> tuple[Page | None, bool]:
     """
-    Open the server's Console page reliably, avoiding #google_vignette traps.
+    Open the server's Console page reliably, preferring direct /server-console URL
+    to avoid overlay/vignette traps, with button-click fallback.
     Returns (console_page, opened_new_tab).
     """
+    direct_console_url = f"{DASH_BASE_URL}/server-console?id={server_id}"
+    try:
+        logger.info("Navigating directly to console URL: %s", direct_console_url)
+        page.goto(direct_console_url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(3000)
+        _dismiss_vignette_if_present(page)
+        _dismiss_adblock_overlay(page)
+        if not _is_dash_list_or_detail_url(page.url) and "/auth/login" not in page.url.lower():
+            return page, False
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Direct console navigation failed (%s); falling back to dashboard triggers", exc)
+
     sources = [
         ("server_detail", f"{DASH_BASE_URL}/server?id={server_id}"),
         ("servers_list", f"{DASH_BASE_URL}/servers"),
@@ -905,6 +943,7 @@ def _open_console_page(
                 page.goto(source_url, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_timeout(2500)
             _dismiss_vignette_if_present(page)
+            _dismiss_adblock_overlay(page)
 
             if source_name == "server_detail":
                 trigger = _locate_console_trigger_on_server_page(page)
@@ -938,6 +977,7 @@ def _open_console_page(
             except PlaywrightTimeoutError:
                 pass
             console_page.wait_for_timeout(3000)
+            _dismiss_adblock_overlay(console_page)
 
             if "#google_vignette" in console_page.url:
                 _dismiss_vignette_if_present(console_page)
@@ -1031,16 +1071,19 @@ def _check_and_start_console(
 
     try:
         logger.info("[%s] Entered console URL: %s", account_name, console_page.url)
+        _dismiss_adblock_overlay(console_page)
 
         state = "unknown"
         for _ in range(9):
             console_page.wait_for_timeout(2000)
+            _dismiss_adblock_overlay(console_page)
             state = _detect_console_power_state(console_page)
             if state != "unknown":
                 break
 
         if state in {"offline", "unknown"}:
             console_page.wait_for_timeout(3000)
+            _dismiss_adblock_overlay(console_page)
             state = _detect_console_power_state(console_page)
 
         if state == "login_required":
@@ -1049,6 +1092,7 @@ def _check_and_start_console(
         elif state == "offline":
             start_btn = console_page.locator('button:has-text("Start")').first
             if start_btn.count() > 0 and start_btn.is_visible() and start_btn.is_enabled():
+                _dismiss_adblock_overlay(console_page)
                 start_btn.click()
                 console_page.wait_for_timeout(7000)
                 after_state = _detect_console_power_state(console_page)
@@ -1154,7 +1198,6 @@ def run_keepalive(
                     _apply_storage_state(context, storage_state)
                 if eff_captcha_provider and eff_captcha_api_key:
                     context.add_init_script(HCAPTCHA_CALLBACK_HOOK_SCRIPT)
-                context.route(AD_BLOCK_REGEX, lambda route: route.abort())
 
                 page = context.pages[0] if context.pages else context.new_page()
                 _ensure_logged_in(
