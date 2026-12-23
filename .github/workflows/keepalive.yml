@@ -91,7 +91,7 @@ jobs:
           MAX_JITTER_SECONDS: ${{ inputs.skip_jitter && '0' || '300' }}
         run: |
           if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run --auto-servernum --server-args="-screen 0 1366x900x24" python3 main.py --headed
+            xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 main.py --headed
           else
             python3 main.py
           fi
