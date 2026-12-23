@@ -5,6 +5,7 @@ import json
 import logging
 import random
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -131,6 +132,43 @@ def _parse_storage_state(raw_state: Any) -> dict[str, Any] | None:
         decoded = base64.b64decode(stripped).decode("utf-8")
         return json.loads(decoded)
     return None
+
+
+def _apply_storage_state(context: BrowserContext, storage_state: dict[str, Any]) -> None:
+    """Restore cookies and localStorage into a persistent BrowserContext."""
+    cookies = storage_state.get("cookies")
+    if isinstance(cookies, list) and cookies:
+        context.add_cookies(cookies)
+
+    origins = storage_state.get("origins")
+    if isinstance(origins, list):
+        origin_map: dict[str, list[dict[str, str]]] = {}
+        for item in origins:
+            if not isinstance(item, dict):
+                continue
+            origin = str(item.get("origin") or "").strip()
+            ls_items = item.get("localStorage")
+            if origin and isinstance(ls_items, list) and ls_items:
+                origin_map[origin] = ls_items
+
+        if origin_map:
+            payload = json.dumps(origin_map, ensure_ascii=False)
+            context.add_init_script(
+                f"""(() => {{
+                    const map = {payload};
+                    const items = map[window.location.origin];
+                    if (!items) return;
+                    if (window.sessionStorage.getItem('__zampto_ls_restored')) return;
+                    for (const entry of items) {{
+                        try {{
+                            if (entry && typeof entry.name === 'string') {{
+                                window.localStorage.setItem(entry.name, String(entry.value ?? ''));
+                            }}
+                        }} catch (e) {{}}
+                    }}
+                    try {{ window.sessionStorage.setItem('__zampto_ls_restored', '1'); }} catch (e) {{}}
+                }})();"""
+            )
 
 
 def _extract_server_ids(account: dict[str, Any]) -> list[str]:
@@ -341,7 +379,7 @@ def _handle_cloudflare_turnstile(
         logger.info("Clicking Turnstile checkbox at (%.1f, %.1f)", click_x, click_y)
         _human_click_point(page, click_x, click_y)
 
-        for _ in range(15):
+        for _ in range(18):
             if _get_turnstile_token(page):
                 logger.info("Cloudflare Turnstile token acquired.")
                 return True
@@ -456,9 +494,9 @@ def _ensure_logged_in(
 
             if _is_turnstile_unavailable(page):
                 last_reason = (
-                    "登录页 Cloudflare Turnstile 验证组件加载失败"
+                    "登录页 Cloudflare Turnstile 验证组件不可用"
                     "（Security verification is temporarily unavailable），"
-                    "请检查该账号代理节点连通性、更换出口 IP 或改用有效的 storage_state"
+                    "请检查代理节点/出口 IP 风控状态或改用有效的 storage_state"
                 )
                 logger.warning("[%s] Turnstile unavailable on attempt %d/%d", account_name, attempt, max_attempts)
                 if attempt < max_attempts:
@@ -474,9 +512,9 @@ def _ensure_logged_in(
             if not turnstile_ok:
                 if _is_turnstile_unavailable(page):
                     last_reason = (
-                        "登录页 Cloudflare Turnstile 验证组件加载失败"
+                        "点击后 Cloudflare Turnstile 验证被拒或不可用"
                         "（Security verification is temporarily unavailable），"
-                        "请检查该账号代理节点连通性、更换出口 IP 或改用有效的 storage_state"
+                        "请更换更干净的代理出口 IP、补全对应 timezone 或改用有效的 storage_state"
                     )
                 else:
                     last_reason = "未能通过登录页 Cloudflare Turnstile 验证，请查看截图、检查代理或改用有效的 storage_state"
@@ -1061,8 +1099,11 @@ def run_keepalive(
     )
 
     storage_state = _parse_storage_state(account.get("storage_state"))
-    launch_kwargs: dict[str, Any] = {
+
+    # 使用 Patchright 推荐的 launch_persistent_context + no_viewport=True，避免视口模拟导致 Cloudflare 拒签
+    context_launch_kwargs: dict[str, Any] = {
         "headless": headless,
+        "no_viewport": True,
         "args": [
             "--no-sandbox",
             "--disable-dev-shm-usage",
@@ -1070,102 +1111,102 @@ def run_keepalive(
         ],
     }
     if not USING_PATCHRIGHT:
-        launch_kwargs["args"].append("--disable-blink-features=AutomationControlled")
+        context_launch_kwargs["args"].append("--disable-blink-features=AutomationControlled")
     if proxy_url:
-        launch_kwargs["proxy"] = {"server": proxy_url}
+        context_launch_kwargs["proxy"] = {"server": proxy_url}
+
+    # 仅在账号显式配置 timezone/locale 时覆写，避免额外 CDP 模拟特征
+    if account.get("timezone"):
+        context_launch_kwargs["timezone_id"] = str(account["timezone"]).strip()
+    if account.get("locale"):
+        context_launch_kwargs["locale"] = str(account["locale"]).strip()
 
     logger.info(
-        "[%s] Browser engine: %s (headless=%s)",
+        "[%s] Browser engine: %s (headless=%s, persistent_context=True)",
         account_name,
         "patchright" if USING_PATCHRIGHT else "playwright",
         headless,
     )
 
-    with sync_playwright() as p:
-        try:
-            browser = p.chromium.launch(channel="chrome", **launch_kwargs)
-            logger.info("[%s] Launched Chrome channel", account_name)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[%s] Chrome channel unavailable (%s); falling back to Chromium", account_name, exc)
-            browser = p.chromium.launch(**launch_kwargs)
+    safe_name = _sanitize_filename(account_name)
+    with tempfile.TemporaryDirectory(prefix=f"zampto_profile_{safe_name}_") as user_data_dir:
+        with sync_playwright() as p:
+            try:
+                context = p.chromium.launch_persistent_context(
+                    user_data_dir=user_data_dir,
+                    channel="chrome",
+                    **context_launch_kwargs,
+                )
+                logger.info("[%s] Launched Chrome persistent context", account_name)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[%s] Chrome channel unavailable (%s); falling back to Chromium", account_name, exc)
+                context = p.chromium.launch_persistent_context(
+                    user_data_dir=user_data_dir,
+                    **context_launch_kwargs,
+                )
 
-        context_kwargs: dict[str, Any] = {
-            "viewport": {"width": 1366, "height": 900},
-            "timezone_id": account.get("timezone", "UTC"),
-            "locale": account.get("locale", "en-US"),
-        }
-        # 仅在无头模式下消除 HeadlessChrome UA 特征；有头模式保持原生 UA 与 Client Hints 一致
-        if headless:
-            chrome_ver = browser.version or "131.0.0.0"
-            context_kwargs["user_agent"] = (
-                f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                f"(KHTML, like Gecko) Chrome/{chrome_ver} Safari/537.36"
-            )
-        if storage_state:
-            context_kwargs["storage_state"] = storage_state
+            try:
+                if storage_state:
+                    _apply_storage_state(context, storage_state)
+                if eff_captcha_provider and eff_captcha_api_key:
+                    context.add_init_script(HCAPTCHA_CALLBACK_HOOK_SCRIPT)
+                context.route(AD_BLOCK_REGEX, lambda route: route.abort())
 
-        context = browser.new_context(**context_kwargs)
-        if eff_captcha_provider and eff_captcha_api_key:
-            context.add_init_script(HCAPTCHA_CALLBACK_HOOK_SCRIPT)
-        context.route(AD_BLOCK_REGEX, lambda route: route.abort())
+                page = context.pages[0] if context.pages else context.new_page()
+                _ensure_logged_in(
+                    page=page,
+                    account=account,
+                    account_name=account_name,
+                    shot_dir=shot_dir,
+                    captcha_provider=eff_captcha_provider,
+                    captcha_api_key=eff_captcha_api_key,
+                )
 
-        page = context.new_page()
-        try:
-            _ensure_logged_in(
-                page=page,
-                account=account,
-                account_name=account_name,
-                shot_dir=shot_dir,
-                captcha_provider=eff_captcha_provider,
-                captcha_api_key=eff_captcha_api_key,
-            )
-
-            for sid in server_ids:
-                srv_result = ServerResult(server_id=sid)
-                try:
-                    _renew_server(
-                        page=page,
-                        account_name=account_name,
-                        server_id=sid,
-                        shot_dir=shot_dir,
-                        result=srv_result,
-                        captcha_provider=eff_captcha_provider,
-                        captcha_api_key=eff_captcha_api_key,
-                    )
-                    _check_and_start_console(
-                        context=context,
-                        page=page,
-                        account_name=account_name,
-                        server_id=sid,
-                        shot_dir=shot_dir,
-                        result=srv_result,
-                    )
-                    if not srv_result.renew_ok or not srv_result.console_ok:
+                for sid in server_ids:
+                    srv_result = ServerResult(server_id=sid)
+                    try:
+                        _renew_server(
+                            page=page,
+                            account_name=account_name,
+                            server_id=sid,
+                            shot_dir=shot_dir,
+                            result=srv_result,
+                            captcha_provider=eff_captcha_provider,
+                            captcha_api_key=eff_captcha_api_key,
+                        )
+                        _check_and_start_console(
+                            context=context,
+                            page=page,
+                            account_name=account_name,
+                            server_id=sid,
+                            shot_dir=shot_dir,
+                            result=srv_result,
+                        )
+                        if not srv_result.renew_ok or not srv_result.console_ok:
+                            report.success = False
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("[%s] Error processing server #%s", account_name, sid)
+                        srv_result.error = str(exc)
                         report.success = False
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("[%s] Error processing server #%s", account_name, sid)
-                    srv_result.error = str(exc)
-                    report.success = False
-                    safe_name = _sanitize_filename(account_name)
-                    err_shot = _safe_screenshot(page, shot_dir / f"error_{safe_name}_{sid}.png", full_page=True)
-                    if err_shot:
-                        srv_result.screenshots.append(err_shot)
-                report.servers.append(srv_result)
-                report.screenshots.extend(srv_result.screenshots)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("[%s] Fatal keepalive error", account_name)
-            report.success = False
-            report.error = str(exc)
-            safe_name = _sanitize_filename(account_name)
-            blocked_shot = shot_dir / f"login_blocked_{safe_name}.png"
-            if blocked_shot.exists():
-                report.screenshots.append(str(blocked_shot))
-            else:
-                err_shot = _safe_screenshot(page, shot_dir / f"fatal_{safe_name}.png", full_page=True)
-                if err_shot:
-                    report.screenshots.append(err_shot)
-        finally:
-            context.close()
-            browser.close()
+                        err_shot = _safe_screenshot(page, shot_dir / f"error_{safe_name}_{sid}.png", full_page=True)
+                        if err_shot:
+                            srv_result.screenshots.append(err_shot)
+                    report.servers.append(srv_result)
+                    report.screenshots.extend(srv_result.screenshots)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("[%s] Fatal keepalive error", account_name)
+                report.success = False
+                report.error = str(exc)
+                blocked_shot = shot_dir / f"login_blocked_{safe_name}.png"
+                if blocked_shot.exists():
+                    report.screenshots.append(str(blocked_shot))
+                else:
+                    active_page = context.pages[0] if context.pages else None
+                    if active_page and not active_page.is_closed():
+                        err_shot = _safe_screenshot(active_page, shot_dir / f"fatal_{safe_name}.png", full_page=True)
+                        if err_shot:
+                            report.screenshots.append(err_shot)
+            finally:
+                context.close()
 
     return report
