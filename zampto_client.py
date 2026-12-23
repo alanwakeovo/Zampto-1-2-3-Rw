@@ -279,6 +279,14 @@ def _get_turnstile_token(page: Page) -> str:
         return ""
 
 
+def _is_turnstile_unavailable(page: Page) -> bool:
+    try:
+        body_text = page.inner_text("body")
+        return "security verification is temporarily unavailable" in body_text.lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _handle_cloudflare_turnstile(
     page: Page,
     captcha_provider: str = "",
@@ -286,9 +294,16 @@ def _handle_cloudflare_turnstile(
 ) -> bool:
     """Detect and solve Cloudflare Turnstile on login page."""
     logger.info("Checking for Cloudflare Turnstile...")
-    has_widget = page.locator(
-        '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]'
-    ).count() > 0
+    if _is_turnstile_unavailable(page):
+        logger.warning("Turnstile reported 'Security verification is temporarily unavailable'.")
+        return False
+
+    has_widget = (
+        page.locator(
+            '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]'
+        ).count()
+        > 0
+    )
     if not has_widget:
         return True
 
@@ -297,6 +312,9 @@ def _handle_cloudflare_turnstile(
         if _get_turnstile_token(page):
             logger.info("Cloudflare Turnstile token auto-acquired.")
             return True
+        if _is_turnstile_unavailable(page):
+            logger.warning("Turnstile switched to temporarily unavailable while auto-checking.")
+            return False
         page.wait_for_timeout(1000)
 
     # Attempt clicking the Turnstile checkbox
@@ -327,6 +345,9 @@ def _handle_cloudflare_turnstile(
             if _get_turnstile_token(page):
                 logger.info("Cloudflare Turnstile token acquired.")
                 return True
+            if _is_turnstile_unavailable(page):
+                logger.warning("Turnstile became temporarily unavailable after click.")
+                return False
             page.wait_for_timeout(1000)
 
     # Optional API fallback if checkbox click didn't yield token
@@ -365,6 +386,22 @@ def _handle_cloudflare_turnstile(
     return bool(_get_turnstile_token(page))
 
 
+def _locate_login_submit_button(page: Page) -> Locator:
+    """Prefer form submit button before falling back to text-matched Login/Sign In buttons."""
+    candidates = [
+        page.locator('button[type="submit"]').first,
+        page.get_by_role("button", name=re.compile(r"^(Login|Sign In)$", re.IGNORECASE)).first,
+        page.locator('button:has-text("Login"), button:has-text("Sign In")').first,
+    ]
+    for loc in candidates:
+        try:
+            if loc.count() > 0 and loc.is_visible():
+                return loc
+        except Exception:  # noqa: BLE001
+            continue
+    return candidates[0]
+
+
 def _ensure_logged_in(
     page: Page,
     account: dict[str, Any],
@@ -373,37 +410,107 @@ def _ensure_logged_in(
     captcha_provider: str = "",
     captcha_api_key: str = "",
 ) -> None:
-    """Verify existing session or perform email/password login."""
-    page.goto(f"{DASH_BASE_URL}/servers", wait_until="domcontentloaded", timeout=45000)
-    page.wait_for_timeout(2500)
-    _dismiss_vignette_if_present(page)
+    """Verify existing session or perform email/password login with verification reload retries."""
+    def _on_request_failed(req: Any) -> None:
+        url = getattr(req, "url", "")
+        if any(k in url for k in ("challenges.cloudflare.com", "hcaptcha.com", "turnstile")):
+            logger.warning("[%s] Verification resource failed: %s (%s)", account_name, url, req.failure)
 
-    if "/auth/login" not in page.url:
-        logger.info("Existing session is active for %s", account_name)
-        return
-
-    email = str(account.get("email") or "").strip()
-    password = str(account.get("password") or "").strip()
-    if not email or not password:
-        raise RuntimeError("Session 已失效且未配置 email/password，请更新 storage_state 或登录凭据")
-
-    logger.info("Session not active; submitting login form for %s", account_name)
-    page.locator('input[type="email"], input[name="email"]').first.fill(email)
-    page.locator('input[type="password"], input[name="password"]').first.fill(password)
-
-    _handle_cloudflare_turnstile(page, captcha_provider, captcha_api_key)
-
-    login_btn = page.locator('button[type="submit"], button:has-text("Login"), button:has-text("Sign In")').first
-    login_btn.click()
-
+    page.on("requestfailed", _on_request_failed)
     try:
-        page.wait_for_url(lambda url: "/auth/login" not in url, timeout=30000)
-    except PlaywrightTimeoutError as exc:
+        page.goto(f"{DASH_BASE_URL}/servers", wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(2500)
+        _dismiss_vignette_if_present(page)
+
+        if "/auth/login" not in page.url:
+            logger.info("Existing session is active for %s", account_name)
+            return
+
+        email = str(account.get("email") or "").strip()
+        password = str(account.get("password") or "").strip()
+        if not email or not password:
+            raise RuntimeError("Session 已失效且未配置 email/password，请更新 storage_state 或登录凭据")
+
         safe_name = _sanitize_filename(account_name)
+        max_attempts = 3
+        last_reason = "登录未跳转，可能触发 Cloudflare Turnstile 人机验证或账号密码有误，请查看截图或改用有效的 storage_state"
+
+        for attempt in range(1, max_attempts + 1):
+            logger.info("[%s] Submitting login form (attempt %d/%d)", account_name, attempt, max_attempts)
+            if attempt > 1:
+                page.reload(wait_until="domcontentloaded", timeout=45000)
+                _dismiss_vignette_if_present(page)
+                if "/auth/login" not in page.url:
+                    logger.info("Session became active after reload for %s", account_name)
+                    return
+
+            # 等待 Turnstile 组件或“暂时不可用”提示出现（避免代理较慢时漏判）
+            try:
+                page.locator(
+                    '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], '
+                    'text="Security verification is temporarily unavailable"'
+                ).first.wait_for(state="visible", timeout=12000)
+            except PlaywrightTimeoutError:
+                pass
+            page.wait_for_timeout(1500)
+
+            if _is_turnstile_unavailable(page):
+                last_reason = (
+                    "登录页 Cloudflare Turnstile 验证组件加载失败"
+                    "（Security verification is temporarily unavailable），"
+                    "请检查该账号代理节点连通性、更换出口 IP 或改用有效的 storage_state"
+                )
+                logger.warning("[%s] Turnstile unavailable on attempt %d/%d", account_name, attempt, max_attempts)
+                if attempt < max_attempts:
+                    page.wait_for_timeout(3000)
+                    continue
+                _safe_screenshot(page, shot_dir / f"login_blocked_{safe_name}.png", full_page=True)
+                raise RuntimeError(last_reason)
+
+            page.locator('input[type="email"], input[name="email"]').first.fill(email)
+            page.locator('input[type="password"], input[name="password"]').first.fill(password)
+
+            turnstile_ok = _handle_cloudflare_turnstile(page, captcha_provider, captcha_api_key)
+            if not turnstile_ok:
+                if _is_turnstile_unavailable(page):
+                    last_reason = (
+                        "登录页 Cloudflare Turnstile 验证组件加载失败"
+                        "（Security verification is temporarily unavailable），"
+                        "请检查该账号代理节点连通性、更换出口 IP 或改用有效的 storage_state"
+                    )
+                else:
+                    last_reason = "未能通过登录页 Cloudflare Turnstile 验证，请查看截图、检查代理或改用有效的 storage_state"
+                logger.warning("[%s] Turnstile not solved on attempt %d/%d", account_name, attempt, max_attempts)
+                if attempt < max_attempts:
+                    page.wait_for_timeout(2500)
+                    continue
+                _safe_screenshot(page, shot_dir / f"login_blocked_{safe_name}.png", full_page=True)
+                raise RuntimeError(last_reason)
+
+            login_btn = _locate_login_submit_button(page)
+            login_btn.click()
+
+            try:
+                page.wait_for_url(lambda url: "/auth/login" not in url, timeout=30000)
+                return
+            except PlaywrightTimeoutError:
+                last_reason = "点击登录后未跳转，可能验证已失效或账号密码有误，请查看截图或改用有效的 storage_state"
+                if attempt < max_attempts:
+                    logger.warning(
+                        "[%s] Login did not redirect on attempt %d/%d, retrying...",
+                        account_name,
+                        attempt,
+                        max_attempts,
+                    )
+                    continue
+
         _safe_screenshot(page, shot_dir / f"login_blocked_{safe_name}.png", full_page=True)
-        raise RuntimeError(
-            "登录未跳转，可能触发 Cloudflare Turnstile 人机验证或账号密码有误，请查看截图或改用有效的 storage_state"
-        ) from exc
+        raise RuntimeError(last_reason)
+    finally:
+        try:
+            page.remove_listener("requestfailed", _on_request_failed)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _extract_expiry(body_text: str) -> str:
@@ -967,7 +1074,12 @@ def run_keepalive(
     if proxy_url:
         launch_kwargs["proxy"] = {"server": proxy_url}
 
-    logger.info("[%s] Browser engine: %s (headless=%s)", account_name, "patchright" if USING_PATCHRIGHT else "playwright", headless)
+    logger.info(
+        "[%s] Browser engine: %s (headless=%s)",
+        account_name,
+        "patchright" if USING_PATCHRIGHT else "playwright",
+        headless,
+    )
 
     with sync_playwright() as p:
         try:
