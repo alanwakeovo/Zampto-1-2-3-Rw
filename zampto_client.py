@@ -482,14 +482,18 @@ def _ensure_logged_in(
                     logger.info("Session became active after reload for %s", account_name)
                     return
 
-            # 等待 Turnstile 组件或“暂时不可用”提示出现（避免代理较慢时漏判）
-            try:
-                page.locator(
-                    '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], '
-                    'text="Security verification is temporarily unavailable"'
-                ).first.wait_for(state="visible", timeout=12000)
-            except PlaywrightTimeoutError:
-                pass
+            # 等待 Turnstile iframe、自动通过的 token 或“暂时不可用”提示出现（避免代理较慢时漏判）
+            wait_deadline = time.monotonic() + 12.0
+            while time.monotonic() < wait_deadline:
+                if _is_turnstile_unavailable(page) or _get_turnstile_token(page):
+                    break
+                iframe_loc = page.locator('iframe[src*="challenges.cloudflare.com"]').first
+                try:
+                    if iframe_loc.count() > 0 and iframe_loc.is_visible():
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                page.wait_for_timeout(500)
             page.wait_for_timeout(1500)
 
             if _is_turnstile_unavailable(page):
